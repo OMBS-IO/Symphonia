@@ -24,5 +24,5 @@ pub use demuxer::ApeReader;
 /// Custom Monkey's Audio codec id (no upstream id exists). `AudioCodecId::new`
 /// ORs `0x8000_0000` with the FourCC, so this never collides with the
 /// numeric well-known ids.
-pub(crate) const CODEC_ID_APE: symphonia_core::codecs::audio::AudioCodecId =
+pub const CODEC_ID_APE: symphonia_core::codecs::audio::AudioCodecId =
     symphonia_core::codecs::audio::AudioCodecId::new(symphonia_core::common::FourCc::new(*b"APE "));
