@@ -125,6 +125,8 @@ pub mod default {
     pub mod codecs {
         //! The `codecs` module re-exports all enabled Symphonia decoders.
 
+        #[cfg(feature = "ape")]
+        pub use symphonia_bundle_ape::ApeDecoder;
         #[cfg(feature = "flac")]
         pub use symphonia_bundle_flac::FlacDecoder;
         #[cfg(any(feature = "mp1", feature = "mp2", feature = "mp3"))]
@@ -148,6 +150,8 @@ pub mod default {
     pub mod formats {
         //! The `formats` module re-exports all enabled Symphonia format readers.
 
+        #[cfg(feature = "ape")]
+        pub use symphonia_bundle_ape::ApeReader;
         #[cfg(feature = "flac")]
         pub use symphonia_bundle_flac::FlacReader;
         #[cfg(any(feature = "mp1", feature = "mp2", feature = "mp3"))]
@@ -241,6 +245,8 @@ pub mod default {
         #[cfg(feature = "alac")]
         registry.register_audio_decoder::<codecs::AlacDecoder>();
 
+        #[cfg(feature = "ape")]
+        registry.register_audio_decoder::<codecs::ApeDecoder>();
         #[cfg(feature = "flac")]
         registry.register_audio_decoder::<codecs::FlacDecoder>();
 
@@ -267,6 +273,8 @@ pub mod default {
         #[cfg(feature = "caf")]
         probe.register_format::<formats::CafReader<'_>>();
 
+        #[cfg(feature = "ape")]
+        probe.register_format::<formats::ApeReader<'_>>();
         #[cfg(feature = "flac")]
         probe.register_format::<formats::FlacReader<'_>>();
 
