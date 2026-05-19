@@ -107,6 +107,13 @@ impl ApeDecoder {
                 _ => Error::DecodeError("ape: decode error"),
             })?;
 
+        // Defense-in-depth (mirrors the FLAC decoder): `render_uninit` panics
+        // if `frame_blocks` exceeds capacity. ape-decoder's format parser
+        // already bounds frame block counts, but guard against malformed
+        // input / future drift rather than panic in the realtime path.
+        if frame_blocks > self.buf.capacity() {
+            return decode_error("ape: frame blocks exceed buffer capacity");
+        }
         self.buf.clear();
         self.buf.render_uninit(Some(frame_blocks));
 

@@ -209,3 +209,63 @@ fn test_seek_to_start() {
     assert_eq!(packet2.pts.get(), 0);
     let _ = decoder.decode(&packet2).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// F1 regression: ApeReader must surface opts.external_data.metadata.
+//
+// Symphonia 0.6's probe runs the native id3v2/ape metadata readers and queues
+// the result into `FormatOptions::external_data.metadata`; FLAC/MP3 consume
+// it via `unwrap_or_default()`. The first 0.6 APE port dropped it
+// (`MetadataLog::default()`), silently losing ALL .ape tags (title/artist/
+// album/ReplayGain) — undetected by the decode-PCM tests, which call
+// `try_new` with `FormatOptions::default()` (no external metadata). This test
+// injects a known tag the way the probe would and asserts it reaches the
+// caller through `ApeReader`.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_external_metadata_is_surfaced() {
+    use std::sync::Arc;
+    use symphonia_core::meta::{
+        MetadataBuilder, MetadataInfo, MetadataLog, StandardTag, Tag, METADATA_ID_NULL,
+    };
+
+    let path = fixture_path("sine_16s_c2000.ape");
+    let file = File::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+
+    let info = MetadataInfo {
+        metadata: METADATA_ID_NULL,
+        short_name: "ape",
+        long_name: "APEv2 (test-injected)",
+    };
+    let mut b = MetadataBuilder::new(info);
+    b.add_tag(Tag::new_from_parts(
+        "Title",
+        "Probe Tag",
+        Some(StandardTag::TrackTitle(Arc::new("Probe Tag".to_string()))),
+    ));
+    let mut log = MetadataLog::default();
+    log.push(b.build());
+
+    let mut opts = FormatOptions::default();
+    opts.external_data.metadata = Some(log);
+
+    let mut reader = ApeReader::try_new(mss, opts).expect("ApeReader::try_new");
+    let md = reader.metadata();
+    let rev = md
+        .current()
+        .expect("metadata revision present — F1 regression: external_data.metadata was dropped");
+    let titles: Vec<&str> = rev
+        .media
+        .tags
+        .iter()
+        .filter_map(|t| match &t.std {
+            Some(StandardTag::TrackTitle(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        titles.contains(&"Probe Tag"),
+        "ApeReader dropped opts.external_data.metadata (F1 regression); got titles={titles:?}"
+    );
+}

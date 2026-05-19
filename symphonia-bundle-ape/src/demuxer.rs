@@ -57,7 +57,7 @@ pub struct ApeReader<'s> {
 }
 
 impl<'s> ApeReader<'s> {
-    pub fn try_new(mss: MediaSourceStream<'s>, _opts: FormatOptions) -> Result<Self> {
+    pub fn try_new(mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         let mut reader = mss;
 
         let file_info = ape_decoder::format::parse(&mut reader).map_err(|e| match e {
@@ -98,9 +98,13 @@ impl<'s> ApeReader<'s> {
             tracks: vec![track],
             attachments: Vec::new(),
             chapters: None,
-            // Empty — Symphonia 0.6's native id3v2/ape metadata readers are
-            // run + queued by the probe (replaces the old hand-rolled map).
-            metadata: MetadataLog::default(),
+            // Symphonia 0.6's native id3v2/ape metadata readers are run by the
+            // probe and queued into `opts.external_data.metadata`; consume it
+            // here (identical to FLAC/MP3) so APEv2 + ID3v2 tags reach the
+            // caller. The old 0.5.5 hand-rolled `read_metadata`/`APE_TAG_MAP`
+            // is replaced by this delegation. Empty when opened without a
+            // probe (e.g. direct `try_new`).
+            metadata: opts.external_data.metadata.unwrap_or_default(),
             file_info,
             current_frame: 0,
         })
