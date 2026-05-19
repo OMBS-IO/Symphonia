@@ -269,3 +269,77 @@ fn test_external_metadata_is_surfaced() {
         "ApeReader dropped opts.external_data.metadata (F1 regression); got titles={titles:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F1 end-to-end (probe path). `test_external_metadata_is_surfaced` proves
+// `try_new` *consumes* `external_data.metadata`, but injects it by hand. This
+// test exercises the REAL production chain: write an APEv2 tag onto a copy of
+// a real .ape, open it via `symphonia::default::get_probe().probe()` (the
+// path eb2's DecoderKind uses), and assert the native APEv2 reader's tags
+// flow through the probe → ApeReader → caller. Guards the regression class
+// the decode-PCM tests + the injection test cannot (probe registration /
+// stream-position handoff / metadata-log delivery).
+// ---------------------------------------------------------------------------
+#[test]
+fn test_probe_surfaces_real_ape_tags() {
+    use std::io::Write;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia_core::meta::StandardTag;
+
+    // Copy an untagged fixture and append an APEv2 tag to it.
+    let src = fixture_path("sine_16s_c2000.ape");
+    let tmp = std::env::temp_dir().join("eb2_ape_tagged_probe_test.ape");
+    std::fs::copy(&src, &tmp).unwrap_or_else(|e| panic!("copy fixture: {e}"));
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)
+            .unwrap();
+        let mut tag = ape_decoder::ApeTag::new();
+        tag.set("Title", "Probe Title");
+        tag.set("Artist", "Probe Artist");
+        tag.set("Album", "Probe Album");
+        ape_decoder::write_tag(&mut f, &tag).expect("write APEv2 tag");
+        f.flush().unwrap();
+    }
+
+    let file = File::open(&tmp).unwrap();
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension("ape");
+
+    let mut reader = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            symphonia_core::meta::MetadataOptions::default(),
+        )
+        .expect("probe should construct an ApeReader for a MAC  stream");
+
+    // The native APEv2 reader must have run and its tags reached the reader.
+    let md = reader.metadata();
+    let rev = md
+        .current()
+        .expect("F1 e2e regression: no metadata surfaced through the probe path");
+
+    let mut title = None;
+    let mut artist = None;
+    let mut album = None;
+    for tag in &rev.media.tags {
+        match &tag.std {
+            Some(StandardTag::TrackTitle(s)) => title = Some(s.as_str().to_string()),
+            Some(StandardTag::Artist(s)) => artist = Some(s.as_str().to_string()),
+            Some(StandardTag::Album(s)) => album = Some(s.as_str().to_string()),
+            _ => {}
+        }
+    }
+
+    assert_eq!(title.as_deref(), Some("Probe Title"), "title via probe path");
+    assert_eq!(artist.as_deref(), Some("Probe Artist"), "artist via probe path");
+    assert_eq!(album.as_deref(), Some("Probe Album"), "album via probe path");
+
+    let _ = std::fs::remove_file(&tmp);
+}

@@ -15,3 +15,12 @@ rust-version = "1.85"
 [dependencies]
 symphonia-core = { version = "0.6.0", path = "../symphonia-core" }
 ape-decoder = { version = "0.3.2", path = "../../decoder" }
+
+[dev-dependencies]
+# Tag-writing for the end-to-end probe-path metadata test (ape-decoder is
+# already a normal dep — version-aligned). The `symphonia` umbrella with
+# only the `ape` feature gives `default::get_probe()` with the APE format
+# reader + native APEv2 metadata reader registered = the real production
+# path (dev-dependency cycle is permitted by Cargo).
+ape-decoder = { version = "0.3.2", path = "../../decoder" }
+symphonia = { version = "0.6.0", path = "../symphonia", default-features = false, features = ["ape"] }
