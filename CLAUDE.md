@@ -32,6 +32,42 @@ only the Symphonia integration layer).
   0.6 port dropped it → *all* `.ape` tags were lost vs 0.5.5.
   Guarded by `test_probe_surfaces_real_ape_tags`.
 - **F5** — `ApeDecoder` output-buffer capacity guard.
+- **F6** — UTF-8-first, Windows-1252-fallback text decode for tag
+  containers that the spec calls UTF-8 but real-world taggers frequently
+  fill with ISO-8859-1 / cp1252 bytes. Adds
+  `symphonia_core::util::text::decode_utf8_or_cp1252_lossy()` and wires
+  it into **eight** call sites that previously used `String::from_utf8_lossy`,
+  spanning four crates:
+  - `symphonia-metadata`: `embedded/vorbis.rs` (Vorbis comments),
+    `embedded/riff.rs` (RIFF INFO), `embedded/flac.rs` (FLAC picture
+    description), `id3v2/frames/readers.rs::decode_string_buf` (ID3v2
+    encoding=3 frames).
+  - `symphonia-format-isomp4`: `atoms/ilst.rs::parse_utf8` (iTunes-style
+    MP4 text atoms — ©nam / ©ART / ©alb / …), `atoms/ilst.rs::MetaTagNamespaceAtom`
+    (the `name` / `mean` sub-atoms inside the `----` free-form namespace).
+  - `symphonia-format-mkv`: `ebml.rs::read_string` (Matroska/WebM tag
+    string elements).
+  - `symphonia-bundle-mp3`: `demuxer.rs::LameTag.encoder` (LAME encoder
+    string in the Xing/Info LAME extension — ASCII by convention, routed
+    through the helper for consistency).
+
+  Without this, accented letters surface as U+FFFD glyphs in the eb2 UI
+  (e.g. "Générations" → "G�n�rations"). The ID3v2 ISO-8859-1 path
+  (encoding=0), UTF-16 paths (encoding=1/2), strict APE tags, and the
+  RIFF/MP4/MKV diagnostic / structural decodes (chunk IDs, atom names,
+  hdlr handler strings, mdhd language codes, debug logs) are intentionally
+  left as-is — those are spec-strict or always-ASCII. Matches the
+  de-facto behaviour of foobar2000 / MusicBee / VLC. Guarded by 4 new
+  unit tests in `symphonia-core::util::text::tests`. Downstream `rust_core`
+  applies the same helper at three additional sites — ICY radio metadata
+  (`streaming/icy.rs`), MP4 / M4B chapter titles
+  (`audiobooks/chapter_parser.rs` at all four tx3g + `chpl` decode paths),
+  and DFF DITI/DIAR/DICM chunks (`dsd/dff_parser.rs::read_text_chunk`) —
+  with end-to-end regression tests for Vorbis
+  (`decoder::sym_compat::tests::vorbis_comment_recovers_latin1_album_tag`),
+  ICY (`streaming::icy::tests::test_icy_metadata_recovers_latin1_title`),
+  and tx3g chapter titles (two tests in
+  `audiobooks::chapter_parser::tests::*_latin1_recovery`).
 - Crate metadata bumped to 0.6.0 / edition 2024 / MSRV 1.85;
   registration wired into `symphonia/src/lib.rs`.
 
@@ -72,6 +108,9 @@ cargo build -p symphonia-codec-aac
 ```
 
 ## Test Commands
+
+Inside an eb2 checkout, a hook blocks `cargo test` without a target. Add `--lib` or
+`--test <name>`, e.g. `cargo test -p symphonia-bundle-ape --test decode`.
 
 ```bash
 # Run all tests (default features)
@@ -120,15 +159,15 @@ MediaSource (file/stream)
   → MediaSourceStream (buffered I/O)
   → Probe (auto-detect format)
   → FormatReader (demux container → Packets)
-  → Decoder (decode Packet → AudioBuffer<S>)
+  → AudioDecoder (decode Packet → GenericAudioBufferRef)
 ```
 
 ### Crate Organization
 
-- **symphonia-core**: Foundation. Defines all core traits (`FormatReader`, `Decoder`, `MediaSource`), types (`AudioBuffer`, `Packet`, `CodecParameters`), error handling, and registries (`CodecRegistry`, `Probe`).
+- **symphonia-core**: Foundation. Defines all core traits (`FormatReader`, `AudioDecoder`, `MediaSource`), types (`AudioBuffer`, `Packet`, `CodecParameters`), error handling, and registries (`CodecRegistry`, `Probe`).
 - **symphonia**: Facade crate. Re-exports all codec/format implementations and provides `default::get_codecs()` / `default::get_probe()` via `lazy_static` singletons.
 - **symphonia-format-\***: Format readers (demuxers) implementing `FormatReader` — WAV, OGG, MKV/WebM, ISO/MP4, RIFF, CAF.
-- **symphonia-codec-\***: Decoders implementing `Decoder` — AAC, ADPCM, ALAC, Opus, PCM, Vorbis, WavPack.
+- **symphonia-codec-\***: Decoders implementing `AudioDecoder` — AAC, ADPCM, ALAC, Opus, PCM, Vorbis, WavPack.
 - **symphonia-bundle-\***: Combined format reader + decoder for APE, FLAC, and MP3.
 - **symphonia-metadata**: Metadata readers (ID3v1/v2, Vorbis comments, ISO/MP4, RIFF).
 - **symphonia-utils-xiph**: Shared utilities for Xiph formats (OGG, FLAC, Vorbis, Opus).
