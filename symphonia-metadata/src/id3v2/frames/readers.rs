@@ -106,8 +106,12 @@ fn decode_string_buf(buf: &[u8], encoding: Encoding) -> String {
             decode_id3v2_iso8859_1(buf).collect()
         }
         Encoding::Utf8 => {
-            // Decode as UTF-8.
-            String::from_utf8_lossy(buf).into_owned()
+            // Decode as UTF-8. Real-world ID3v2.4 taggers (EAC, foobar2000 ≤ 1.5,
+            // older Mp3tag installs) sometimes mark frames UTF-8 while writing
+            // ISO-8859-1 / Windows-1252 bytes. Fall back to Windows-1252 when the
+            // buffer isn't valid UTF-8 — parity with our Vorbis / RIFF / FLAC
+            // picture-description handling.
+            text::decode_utf8_or_cp1252_lossy(buf)
         }
         Encoding::Utf16Bom | Encoding::Utf16Be => {
             // Decode as UTF-16. If a byte-order-mark is present, it will be respected. Otherwise,

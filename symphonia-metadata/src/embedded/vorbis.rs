@@ -332,8 +332,12 @@ fn parse_vorbis_comment(buf: &[u8]) -> Result<ParsedComment> {
     // Vorbis Comments are stored as <Key>=<Value> pairs where <Key> is a reduced ASCII-only
     // identifier and <Value> is a UTF-8 string value.
     //
-    // Convert the entire comment into a UTF-8 string.
-    let comment = String::from_utf8_lossy(buf);
+    // The Vorbis spec mandates UTF-8 for the value, but many real-world taggers (older
+    // EAC presets, foobar2000 ≤ 1.5, some Linux rippers, certain label-supplied compilations)
+    // write ISO-8859-1 / Windows-1252 bytes instead. Decode as UTF-8 first, falling back to
+    // Windows-1252 when the buffer isn't valid UTF-8 — matches the de-facto behaviour of
+    // foobar2000 / MusicBee / VLC and avoids U+FFFD glyphs on otherwise valid tag values.
+    let comment = text::decode_utf8_or_cp1252_lossy(buf);
 
     // Split the comment into key and value at the first '=' character.
     if let Some((key, value)) = comment.split_once('=') {

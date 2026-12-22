@@ -17,6 +17,7 @@ use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Sc
 use symphonia_core::formats::well_known::{FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3};
 use symphonia_core::io::*;
 use symphonia_core::meta::{Metadata, MetadataLog};
+use symphonia_core::util::text;
 
 use crate::common::{FrameHeader, MpegLayer};
 use crate::header::{self, MAX_MPEG_FRAME_SIZE, MPEG_HEADER_LEN};
@@ -892,7 +893,10 @@ fn try_read_info_tag_inner(buf: &[u8], header: &FrameHeader) -> Result<Option<Xi
         if is_tag_ok {
             // The CRC matched or is not present.
             Some(LameTag {
-                encoder: String::from_utf8_lossy(&encoder).into(),
+                // F6: LAME encoder string is ASCII by convention ("LAME3.100") but
+                // route through the cp1252 fallback for consistency with the other
+                // Symphonia text-decode sites. Net-no-change for spec-conformant taggers.
+                encoder: text::decode_utf8_or_cp1252_lossy(&encoder),
                 replaygain_peak,
                 replaygain_radio,
                 replaygain_audiophile,

@@ -420,6 +420,28 @@ pub mod text {
         })
     }
 
+    /// Decode `buf` as UTF-8, falling back to Windows-1252 when the bytes are
+    /// not valid UTF-8.
+    ///
+    /// Several tag containers nominally require UTF-8 (Vorbis comments,
+    /// ID3v2 frames whose encoding byte is 0x03, FLAC picture descriptions)
+    /// or strongly imply it by convention (RIFF INFO), but real-world taggers
+    /// often write ISO-8859-1 / Windows-1252 bytes anyway. `String::from_utf8_lossy`
+    /// substitutes every invalid byte with U+FFFD which surfaces as user-visible
+    /// `?` glyphs (e.g. "Générations" → "G�n�rations"). This helper preserves
+    /// strict UTF-8 behaviour for well-formed inputs and recovers the common
+    /// real-world case by re-decoding the entire buffer as cp1252 — what
+    /// foobar2000, MusicBee and VLC have done for years.
+    ///
+    /// Strict UTF-8 callers (ID3v2 ISO-8859-1 frames, ID3v2 UTF-16 frames,
+    /// APE tags) intentionally do NOT use this helper.
+    pub fn decode_utf8_or_cp1252_lossy(buf: &[u8]) -> String {
+        match std::str::from_utf8(buf) {
+            Ok(s) => s.to_string(),
+            Err(_) => decode_cp1252_lossy(buf).collect(),
+        }
+    }
+
     /// Create an iterator over UTF-16 big-endian (BE) encoded characters in `buf`.
     ///
     /// If a byte-order marker (BOM) is present, it will be respected. Otherwise, big-endian is
@@ -589,6 +611,87 @@ pub mod text {
                 decode_utf16le_lossy(&[0x20, 0x00, 0xfe, 0xff]).collect::<String>(),
                 String::from(" \u{fffe}")
             );
+        }
+
+        /// Round-trip well-formed UTF-8 unchanged.
+        #[test]
+        fn utf8_or_cp1252_preserves_valid_utf8() {
+            use super::decode_utf8_or_cp1252_lossy;
+
+            // ASCII.
+            assert_eq!(decode_utf8_or_cp1252_lossy(b"hello"), "hello");
+            // Multi-byte UTF-8 (é = 0xC3 0xA9, em-dash = 0xE2 0x80 0x94).
+            assert_eq!(decode_utf8_or_cp1252_lossy(b"caf\xc3\xa9"), "café");
+            assert_eq!(
+                decode_utf8_or_cp1252_lossy(b"hello\xe2\x80\x94world"),
+                "hello\u{2014}world"
+            );
+            // Empty.
+            assert_eq!(decode_utf8_or_cp1252_lossy(b""), "");
+        }
+
+        /// Real-world regression: Vorbis comment "Album=Générations Reggae Dancehall"
+        /// where the tagger wrote each é as a single Latin-1 byte (0xE9). Before this
+        /// helper, `String::from_utf8_lossy` substituted each 0xE9 with U+FFFD and the
+        /// user saw "G�n�rations". With the cp1252 fallback the original characters
+        /// are recovered.
+        #[test]
+        fn utf8_or_cp1252_recovers_latin1_accents() {
+            use super::decode_utf8_or_cp1252_lossy;
+
+            // Single Latin-1 é at 0xE9.
+            assert_eq!(decode_utf8_or_cp1252_lossy(b"caf\xe9"), "café");
+            // The exact byte pattern observed in /sdcard/Download/114-sister_nancy-bam_bam.flac
+            // (Wagram "Générations Reggae Dancehall" compilation).
+            assert_eq!(
+                decode_utf8_or_cp1252_lossy(b"G\xe9n\xe9rations Reggae Dancehall"),
+                "Générations Reggae Dancehall"
+            );
+            // German umlauts (ä=0xE4, ö=0xF6, ü=0xFC, ß=0xDF).
+            assert_eq!(decode_utf8_or_cp1252_lossy(b"M\xfcnchner Stra\xdfe"), "Münchner Straße");
+            // Spanish ñ (0xF1) and ¿ (0xBF).
+            assert_eq!(decode_utf8_or_cp1252_lossy(b"\xbfQu\xe9 a\xf1o?"), "¿Qué año?");
+        }
+
+        /// The Windows-1252 fallback resolves bytes in the 0x80-0x9F printable range
+        /// (curly quotes, em-dash, ellipsis) that ISO-8859-1 leaves as control codes.
+        /// Common when taggers paste from Word / web sources into a non-UTF-8 tag.
+        #[test]
+        fn utf8_or_cp1252_recovers_cp1252_punctuation() {
+            use super::decode_utf8_or_cp1252_lossy;
+
+            // Curly single quote (0x92) and curly double quotes (0x93, 0x94).
+            assert_eq!(
+                decode_utf8_or_cp1252_lossy(b"it\x92s \x93great\x94"),
+                "it\u{2019}s \u{201c}great\u{201d}"
+            );
+            // Em-dash (0x97) and ellipsis (0x85).
+            assert_eq!(
+                decode_utf8_or_cp1252_lossy(b"wait\x85 yes\x97no"),
+                "wait\u{2026} yes\u{2014}no"
+            );
+        }
+
+        /// Output must NEVER contain U+FFFD for any byte in the 0x00-0xFF range —
+        /// that's the bug this helper exists to fix. A mixed buffer (valid UTF-8
+        /// preamble + lone Latin-1 byte) takes the cp1252 fallback for the WHOLE
+        /// buffer, but the result must still be free of U+FFFD.
+        #[test]
+        fn utf8_or_cp1252_never_emits_replacement_char_for_latin1_input() {
+            use super::decode_utf8_or_cp1252_lossy;
+
+            let s = decode_utf8_or_cp1252_lossy(b"G\xe9n\xe9rations");
+            assert!(
+                !s.contains('\u{FFFD}'),
+                "must not emit U+FFFD for valid Latin-1 input; got {s:?}"
+            );
+
+            // Defined cp1252 byte (em-dash 0x97) plus undefined-in-cp1252 byte (0x81):
+            // the defined byte resolves, the undefined byte resolves to U+FFFD. This
+            // matches `decode_cp1252_lossy` and is the intended behaviour — only
+            // genuinely-unmapped bytes should produce U+FFFD.
+            let s = decode_utf8_or_cp1252_lossy(b"a\x97b\x81c");
+            assert_eq!(s, "a\u{2014}b\u{FFFD}c");
         }
     }
 }

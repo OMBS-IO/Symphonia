@@ -9,6 +9,7 @@ use std::io::SeekFrom;
 
 use symphonia_core::io::{MediaSource, ReadBytes, SeekBuffered};
 use symphonia_core::util::bits::sign_extend_leq64_to_i64;
+use symphonia_core::util::text;
 
 /// `EbmlError` provides an enumeration of all possible EBML iterator errors.
 #[non_exhaustive]
@@ -795,7 +796,10 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                             let data = self.reader.read_boxed_slice_exact(size)?;
                             self.discard_current();
                             let bytes = data.split(|b| *b == 0).next().unwrap_or(&data);
-                            Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+                            // F6: Matroska/WebM string elements are UTF-8 by EBML spec, but
+                            // some legacy taggers / muxers emit Latin-1 / cp1252 bytes. Match
+                            // the recovery behaviour applied to Vorbis / MP4 / RIFF metadata.
+                            Ok(Some(text::decode_utf8_or_cp1252_lossy(bytes)))
                         }
                     }
                 }

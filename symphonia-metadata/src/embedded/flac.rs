@@ -21,6 +21,7 @@ use symphonia_core::meta::{
     Visual,
 };
 use symphonia_core::units::{TimeBase, Timestamp};
+use symphonia_core::util::text;
 
 use crate::embedded::vorbis;
 use crate::utils::id3v2::get_visual_key_from_picture_type;
@@ -87,11 +88,12 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     // Read the description bytes.
     let desc_buf = reader.read_boxed_slice_exact(desc_len)?;
 
-    // Convert to a UTF-8 string.
-    let desc = String::from_utf8_lossy(&desc_buf);
+    // Convert to a UTF-8 string. Spec says UTF-8 but tolerate Windows-1252
+    // for parity with the Vorbis-comment handling above.
+    let desc = text::decode_utf8_or_cp1252_lossy(&desc_buf);
 
     if !desc.is_empty() {
-        let desc = Arc::new(desc.into_owned());
+        let desc = Arc::new(desc);
         let tag =
             Tag::new_from_parts("DESCRIPTION", desc.clone(), Some(StandardTag::Description(desc)));
 

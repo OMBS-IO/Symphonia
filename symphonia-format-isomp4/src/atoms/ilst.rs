@@ -104,8 +104,16 @@ fn parse_no_type(data: &[u8]) -> Option<RawValue> {
 
 fn parse_utf8(data: &[u8]) -> Option<RawValue> {
     // UTF8, no null-terminator or count.
-    let text = String::from_utf8_lossy(data);
-    Some(RawValue::from(text))
+    //
+    // F6: iTunes-style MP4 `ilst` text atoms (©nam, ©ART, ©alb, ©day, …) are
+    // spec'd as UTF-8 but some encoders (older iTunes versions, Mp3tag default
+    // presets for M4A) emit ISO-8859-1 / cp1252 bytes. UTF-8-first with
+    // Windows-1252 fallback recovers those without changing well-formed UTF-8
+    // behaviour. Local bound to `decoded` to avoid shadowing the imported
+    // `text::` module name (compiles either way; this is purely a readability
+    // fix).
+    let decoded = text::decode_utf8_or_cp1252_lossy(data);
+    Some(RawValue::from(decoded))
 }
 
 fn parse_utf16(data: &[u8]) -> Option<RawValue> {
@@ -622,7 +630,11 @@ impl Atom for MetaTagNamespaceAtom {
         let buf = it.read_boxed_slice_exact(size as usize)?;
 
         // Do a lossy conversion because metadata should not prevent the demuxer from working.
-        let value = String::from_utf8_lossy(&buf).to_string();
+        // F6: name/mean atoms inside the `----` free-form tag namespace are
+        // expected ASCII / UTF-8 in practice, but use the cp1252 fallback for
+        // consistency with the typed-data atoms — keeps a tagger that emits
+        // Latin-1 namespace strings from poisoning tag-key matching downstream.
+        let value = text::decode_utf8_or_cp1252_lossy(&buf);
 
         Ok(MetaTagNamespaceAtom { value })
     }

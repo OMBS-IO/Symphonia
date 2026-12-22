@@ -18,6 +18,7 @@ mod info {
 
     use symphonia_core::errors::{Result, decode_error};
     use symphonia_core::meta::{MetadataBuilder, RawTag};
+    use symphonia_core::util::text;
 
     use crate::utils::std_tag::*;
 
@@ -82,7 +83,10 @@ mod info {
 
         // Safety: Key is always ASCII.
         let key = str::from_utf8(&chunk_id).unwrap();
-        let value = String::from_utf8_lossy(buf);
+        // RIFF INFO has no encoding marker; convention is Windows-1252. Decode as UTF-8 first
+        // (modern taggers write UTF-8 even though the spec doesn't formally require it), fall
+        // back to cp1252 when invalid.
+        let value = text::decode_utf8_or_cp1252_lossy(buf);
 
         builder.add_mapped_tags(RawTag::new(key, value), &RIFF_INFO_MAP);
 
