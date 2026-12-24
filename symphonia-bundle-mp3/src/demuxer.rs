@@ -46,6 +46,22 @@ pub struct MpaReader<'s> {
     metadata: MetadataLog,
     first_packet_pos: u64,
     next_packet_ts: Timestamp,
+    /// How far the number of frames of the track can be trusted.
+    length: Length,
+    /// Of an estimated length: how many audio frames a byte is, for each part of the file. The
+    /// parts are equally long.
+    densities: Vec<f64>,
+}
+
+/// How far the number of frames of a track can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Length {
+    /// A tag states it, and the file is as long as the tag says. What comes after it is no audio.
+    Stated,
+    /// A tag states it, but doesn't say for how many bytes. There can be more after it.
+    Unchecked,
+    /// Estimated. The file is read up to its end, and only then is the length known.
+    Estimated,
 }
 
 impl Scoreable for MpaReader<'_> {
@@ -194,17 +210,29 @@ impl FormatReader for MpaReader<'_> {
             None => return Ok(None),
         };
 
+        let end_ts = self.tracks[0]
+            .num_frames
+            .map(Duration::from)
+            .and_then(|dur| dur.timestamp_from(Timestamp::ZERO));
+
+        let end_ts = match self.length {
+            Length::Stated => end_ts,
+            // Only the padding is cut off. A packet after that is audio the tag doesn't know of.
+            Length::Unchecked => end_ts.filter(|end| {
+                let padding = Duration::from(self.tracks[0].padding.unwrap_or(0));
+                end.checked_add(padding).is_some_and(|end| pts < end)
+            }),
+            Length::Estimated => {
+                self.improve_estimate();
+                None
+            }
+        };
+
         // Build the packet.
         let packet = PacketBuilder::new()
             .track_id(0)
             .pts(pts)
-            .trimmed_dur(
-                dur,
-                self.tracks[0]
-                    .num_frames
-                    .map(Duration::from)
-                    .and_then(|dur| dur.timestamp_from(Timestamp::ZERO)),
-            )
+            .trimmed_dur(dur, end_ts)
             .data(data)
             .build();
 
@@ -260,7 +288,7 @@ impl FormatReader for MpaReader<'_> {
             return seek_error(SeekErrorKind::OutOfRange);
         }
         else if let Some(max_ts) = max_ts {
-            if required_ts > max_ts {
+            if required_ts > max_ts && self.length == Length::Stated {
                 return seek_error(SeekErrorKind::OutOfRange);
             }
         }
@@ -284,7 +312,11 @@ impl FormatReader for MpaReader<'_> {
         // In accurate seek mode, the underlying media source stream will not be seeked unless the
         // required timestamp is in the past, in which case the stream is seeked back to the start.
         match mode {
-            SeekMode::Coarse if is_seekable => self.preseek_coarse(required_ts, min_ts, max_ts)?,
+            SeekMode::Coarse if is_seekable => {
+                // Without a sure length, a place after it is looked for from the end on.
+                let place = max_ts.map_or(required_ts, |max_ts| required_ts.min(max_ts));
+                self.preseek_coarse(place, min_ts, max_ts)?
+            }
             SeekMode::Accurate => self.preseek_accurate(required_ts, min_ts)?,
             _ => (),
         };
@@ -297,6 +329,7 @@ impl FormatReader for MpaReader<'_> {
         // entire stream could potentially be parsed.
         let mut frames: [FramePos; MAX_REF_FRAMES] = Default::default();
         let mut n_parsed = 0;
+        let mut body = Vec::new();
 
         loop {
             // Sync to the next frame.
@@ -381,7 +414,18 @@ impl FormatReader for MpaReader<'_> {
             };
 
             // Otherwise, ignore the frame body.
-            self.reader.ignore_bytes(header.frame_size as u64)?;
+            body.clear();
+            body.extend_from_slice(&sync.to_be_bytes());
+            body.resize(MPEG_HEADER_LEN + header.frame_size, 0);
+            self.reader.read_buf_exact(&mut body[MPEG_HEADER_LEN..])?;
+
+            // The tag of another part is no audio, and reading packets leaves it out as well.
+            if try_read_info_tag(&body, &header).is_some()
+                || try_read_vbri_tag(&body, &header).is_some()
+            {
+                n_parsed -= 1;
+                continue;
+            }
 
             // Increment the timestamp for the next packet.
             self.next_packet_ts = next_packet_ts;
@@ -408,6 +452,8 @@ impl<'s> MpaReader<'s> {
     pub fn try_new(mut mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         // Try to read the first MPEG frame.
         let (header, packet) = read_mpeg_frame_strict(&mut mss)?;
+        let audio_pos = mss.pos() - packet.len() as u64;
+        let mut length = Length::Unchecked;
 
         // Use the header to populate the codec parameters.
         let mut codec_params = AudioCodecParameters::new();
@@ -439,13 +485,25 @@ impl<'s> MpaReader<'s> {
                 // Remove delay and padding frames.
                 let discard = track.delay.unwrap_or(0) + track.padding.unwrap_or(0);
 
-                track.with_num_frames(num_frames.saturating_sub(u64::from(discard)));
+                let num_frames = num_frames.saturating_sub(u64::from(discard));
+
+                if let Some(num_bytes) = info_tag.num_bytes.filter(|n| *n > 0) {
+                    length = check_length(&mut mss, audio_pos, num_bytes.into(), &header);
+                }
+
+                track.with_num_frames(num_frames);
             }
         }
         else if let Some(vbri_tag) = try_read_vbri_tag(&packet, &header) {
             info!("using vbri header for duration");
 
-            let num_frames = u64::from(vbri_tag.num_mpeg_frames) * u64::from(header.num_frames());
+            let num_frames =
+                u64::from(vbri_tag.num_mpeg_frames) * u64::from(header.num_frames());
+            let num_bytes = u64::from(vbri_tag.num_bytes);
+
+            if num_bytes > 0 {
+                length = check_length(&mut mss, audio_pos, num_bytes, &header);
+            }
 
             // Check if there is a VBRI tag.
             track.with_num_frames(num_frames);
@@ -454,18 +512,18 @@ impl<'s> MpaReader<'s> {
             // The first frame was not a Xing/Info header, rewind back to the start of the frame so
             // that it may be decoded.
             mss.seek_buffered_rev(MPEG_HEADER_LEN + header.frame_size);
-
-            // Likely not a VBR file, so estimate the duration if seekable.
-            if mss.is_seekable() {
-                info!("estimating duration from bitrate, may be inaccurate for vbr files");
-
-                if let Some(n_mpeg_frames) = estimate_num_mpeg_frames(&mut mss) {
-                    track.with_num_frames(n_mpeg_frames * u64::from(header.num_frames()));
-                }
-            }
+            length = Length::Estimated;
         }
 
-        if let Some(num_frames) = track.num_frames {
+        let mut densities = Vec::new();
+
+        if length == Length::Estimated && mss.is_seekable() {
+            info!("estimating duration from bitrate, may be inaccurate for vbr files");
+            densities = measure_densities(&mut mss, &header).unwrap_or_default();
+        }
+
+        // Without a duration, the number of frames is an estimate.
+        if let Some(num_frames) = track.num_frames.filter(|_| length != Length::Estimated) {
             // Duration equals the number of frames because the timebase is always 1 / sample rate.
             track.with_duration(Duration::from(num_frames));
         }
@@ -473,7 +531,7 @@ impl<'s> MpaReader<'s> {
         let first_packet_pos = mss.pos();
         let next_packet_ts = Timestamp::from(-i64::from(track.delay.unwrap_or(0)));
 
-        Ok(MpaReader {
+        let mut reader = MpaReader {
             reader: mss,
             media_info: MediaInfo::from_track(&track),
             tracks: vec![track],
@@ -481,7 +539,33 @@ impl<'s> MpaReader<'s> {
             metadata: opts.external_data.metadata.unwrap_or_default(),
             first_packet_pos,
             next_packet_ts,
-        })
+            length,
+            densities,
+        };
+
+        reader.improve_estimate();
+
+        Ok(reader)
+    }
+
+    /// Only what is still to be read is an estimate. So this gets better, and at the end it is
+    /// right.
+    fn improve_estimate(&mut self) {
+        let Some(byte_len) = self.reader.byte_len().filter(|_| !self.densities.is_empty()) else {
+            return;
+        };
+
+        let part_len =
+            byte_len.saturating_sub(self.first_packet_pos) as f64 / self.densities.len() as f64;
+        let read_len = self.reader.pos().saturating_sub(self.first_packet_pos) as f64;
+
+        let left: f64 = (1..)
+            .zip(&self.densities)
+            .map(|(n, density)| (part_len * f64::from(n) - read_len).clamp(0.0, part_len) * density)
+            .sum();
+
+        let read = Timestamp::ZERO.duration_to(self.next_packet_ts).map_or(0, |dur| dur.get());
+        self.tracks[0].num_frames = Some(read + left as u64);
     }
 
     /// Seeks the media source stream to a byte position roughly where the packet with the required
@@ -671,57 +755,160 @@ fn read_main_data_begin<B: ReadBytes>(reader: &mut B, header: &FrameHeader) -> R
     Ok(main_data_begin)
 }
 
-/// Estimates the total number of MPEG frames in the media source stream.
-fn estimate_num_mpeg_frames(reader: &mut MediaSourceStream<'_>) -> Option<u64> {
+/// Checks if the audio, which begins at `audio_pos`, ends where a tag says. The reader stays
+/// where it is.
+fn check_length(
+    reader: &mut MediaSourceStream<'_>,
+    audio_pos: u64,
+    num_bytes: u64,
+    header: &FrameHeader,
+) -> Length {
+    /// Some encoders don't count the frame with the tag, so one can follow.
+    const MIN_FRAMES: usize = 4;
+
+    let Some(byte_len) = reader.byte_len().filter(|_| reader.is_seekable()) else {
+        return Length::Unchecked;
+    };
+
+    // Some count from the start of the file.
+    if byte_len < num_bytes {
+        info!("the file is shorter than its xing or vbri tag says");
+        return Length::Estimated;
+    }
+
+    let end_pos = audio_pos + num_bytes;
+
+    if end_pos + (MIN_FRAMES * MPEG_HEADER_LEN) as u64 > byte_len {
+        return Length::Stated;
+    }
+
+    let pos = reader.pos();
+    let goes_on = is_followed_by_audio(reader, end_pos, header, MIN_FRAMES).unwrap_or(false);
+
+    match reader.seek(SeekFrom::Start(pos)) {
+        Ok(_) if !goes_on => Length::Stated,
+        _ => {
+            info!("the audio goes on after the end that its xing or vbri tag says");
+            Length::Estimated
+        }
+    }
+}
+
+/// Checks if the audio goes on at `pos`, as in joined files, maybe after the tags of the parts.
+fn is_followed_by_audio(
+    reader: &mut MediaSourceStream<'_>,
+    mut pos: u64,
+    header: &FrameHeader,
+    min_frames: usize,
+) -> Result<bool> {
+    /// The end of one part and the start of the next can both have tags.
+    const MAX_TAGS: usize = 4;
+
+    for _ in 0..=MAX_TAGS {
+        reader.seek(SeekFrom::Start(pos))?;
+
+        let mut start = [0; 16];
+        reader.read_buf_exact(&mut start)?;
+
+        if start.starts_with(b"TAG") {
+            pos += 128;
+        }
+        else if start.starts_with(b"ID3") {
+            let size = start[6..10].iter().fold(0, |size, b| size << 7 | u64::from(b & 0x7f));
+            pos += 10 + size;
+        }
+        else if start.starts_with(b"APETAGEX") {
+            // The size is without the header, which is where this is.
+            pos += 32 + u64::from(u32::from_le_bytes([start[12], start[13], start[14], start[15]]));
+        }
+        else {
+            break;
+        }
+    }
+
+    reader.seek(SeekFrom::Start(pos))?;
+
+    for _ in 0..min_frames {
+        let sync = reader.read_be_u32()?;
+
+        if !header::is_frame_header_word_synced(sync) {
+            return Ok(false);
+        }
+
+        // The parts can be of a different kind.
+        let next = header::parse_frame_header(sync)?;
+
+        if next.layer != header.layer {
+            return Ok(false);
+        }
+
+        reader.ignore_bytes(next.frame_size as u64)?;
+    }
+
+    Ok(true)
+}
+
+/// Measures how many audio frames a byte is, at a few places all over the file: a song can start
+/// with silence, for which a variable bitrate is low. The reader stays where it is.
+fn measure_densities(
+    reader: &mut MediaSourceStream<'_>,
+    header: &FrameHeader,
+) -> Option<Vec<f64>> {
+    const MAX_PARTS: u64 = 8;
+    /// Shorter parts are not worth it.
+    const MIN_PART_LEN: u64 = 16 * 1024;
+
+    let start_pos = reader.pos();
+    let total_len = reader.byte_len()?.checked_sub(start_pos)?;
+    let parts = (total_len / MIN_PART_LEN).clamp(1, MAX_PARTS);
+
+    let mut densities = Vec::new();
+
+    for part in 0..parts {
+        // In the middle of the part. A short file is measured from its start.
+        let pos = if parts == 1 { 0 } else { total_len * (2 * part + 1) / (2 * parts) };
+
+        if reader.seek(SeekFrom::Start(start_pos + pos)).is_err() {
+            break;
+        }
+
+        // A part without music, such as a picture in a tag at the end, has none.
+        let avg_mpeg_frame_len = measure_avg_mpeg_frame_len(reader);
+        densities.push(avg_mpeg_frame_len.map_or(0.0, |len| header.num_frames() as f64 / len));
+    }
+
+    // Rewind back to the first frame seen upon entering this function.
+    reader.seek(SeekFrom::Start(start_pos)).ok()?;
+
+    Some(densities)
+}
+
+/// Measures the average length of up-to 16 MPEG frames from the next one on.
+fn measure_avg_mpeg_frame_len(reader: &mut MediaSourceStream<'_>) -> Option<f64> {
     const MAX_FRAMES: u32 = 16;
     const MAX_LEN: usize = 16 * 1024;
 
-    // Macro to convert a Result to Option, and break a loop on exit.
-    macro_rules! break_on_err {
-        ($expr:expr) => {
-            match $expr {
-                Ok(a) => a,
-                _ => break None,
-            }
+    let (_, packet) = read_mpeg_frame_strict(reader).ok()?;
+
+    let mut total_frame_len = packet.len();
+    let mut total_frames = 1;
+
+    while total_frames <= MAX_FRAMES && total_frame_len <= MAX_LEN {
+        // The file ends, or there is something else between the frames.
+        let Ok(header) = reader.read_be_u32().map_err(Error::from).and_then(header::parse_frame_header)
+        else {
+            break;
         };
-    }
 
-    let start_pos = reader.pos();
+        if reader.ignore_bytes(header.frame_size as u64).is_err() {
+            break;
+        }
 
-    let mut total_frame_len = 0;
-    let mut total_frames = 0;
-
-    let total_len = match reader.byte_len() {
-        Some(len) => len - start_pos,
-        _ => return None,
-    };
-
-    let num_mpeg_frames = loop {
-        // Read the frame header.
-        let header_val = break_on_err!(reader.read_be_u32());
-
-        // Parse the frame header.
-        let header = break_on_err!(header::parse_frame_header(header_val));
-
-        // Tabulate the size.
         total_frame_len += MPEG_HEADER_LEN + header.frame_size;
         total_frames += 1;
+    }
 
-        // Ignore the frame body.
-        break_on_err!(reader.ignore_bytes(header.frame_size as u64));
-
-        // Read up-to 16 frames, or 16kB, then calculate the average MPEG frame length, and from
-        // that, the total number of MPEG frames.
-        if total_frames > MAX_FRAMES || total_frame_len > MAX_LEN {
-            let avg_mpeg_frame_len = total_frame_len as f64 / total_frames as f64;
-            break Some((total_len as f64 / avg_mpeg_frame_len) as u64);
-        }
-    };
-
-    // Rewind back to the first frame seen upon entering this function.
-    reader.seek_buffered_rev((reader.pos() - start_pos) as usize);
-
-    num_mpeg_frames
+    Some(total_frame_len as f64 / f64::from(total_frames))
 }
 
 const XING_TAG_ID: [u8; 4] = *b"Xing";
