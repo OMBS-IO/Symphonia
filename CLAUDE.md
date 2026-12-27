@@ -68,6 +68,12 @@ only the Symphonia integration layer).
   ICY (`streaming::icy::tests::test_icy_metadata_recovers_latin1_title`),
   and tx3g chapter titles (two tests in
   `audiobooks::chapter_parser::tests::*_latin1_recovery`).
+- **AAC in MP4 without the encoder's delay and padding.** `symphonia-format-isomp4`
+  (`demuxer.rs::Edit`) takes them from the edit list or from the `iTunSMPB` tag, trims the
+  packets, and counts timestamps, length and seeks from the first real frame;
+  `symphonia-codec-aac` applies the trims. Only for plain AAC-LC whose timescale is its sample
+  rate, one edit at normal speed, and at most one second at each end; anything else is read as
+  upstream does. Guarded by unit tests in both crates.
 - Crate metadata bumped to 0.6.0 / edition 2024 / MSRV 1.85;
   registration wired into `symphonia/src/lib.rs`.
 

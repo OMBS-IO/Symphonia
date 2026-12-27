@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use symphonia_core::codecs::CodecParameters;
+use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
 use symphonia_core::support_format;
 
 use symphonia_core::errors::{
@@ -15,7 +16,7 @@ use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataLog, RawValue};
 use symphonia_core::units::Time;
 
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ use std::io::{Seek, SeekFrom};
 use std::num::NonZero;
 use std::sync::Arc;
 
+use crate::atoms::elst::ElstEntry;
+use crate::atoms::stts::SampleDurationEntry;
 use crate::atoms::{AtomError, AtomIterator, AtomType, ReadAtom};
 use crate::atoms::{FtypAtom, MetaAtom, MoofAtom, MoovAtom, SidxAtom, TrakAtom};
 use crate::stream::*;
@@ -46,10 +49,138 @@ pub struct TrackState {
     next_sample: u32,
     /// The current sample byte position relative to the start of the track.
     next_sample_pos: u64,
+    /// The part of the track that is presented, if that isn't all of it.
+    edit: Option<Edit>,
+}
+
+/// What remains of an AAC track without the encoder's delay and padding. In the track's timebase,
+/// which is the sample rate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Edit {
+    start: u64,
+    end: u64,
+}
+
+/// How many frames the decoder makes of each packet, also of a last one that says less.
+const AAC_FRAMES: u32 = 1024;
+
+impl Edit {
+    /// What to cut off of `trak`. `None`, and nothing is, if it isn't plain AAC, or if anything
+    /// about it is unusual.
+    fn of(trak: &TrakAtom, moov: &MoovAtom, track: &Track) -> Option<Self> {
+        let Some(CodecParameters::Audio(audio)) = &track.codec_params
+        else {
+            return None;
+        };
+        let rate = trak.mdia.mdhd.timescale;
+        if audio.codec != CODEC_ID_AAC
+            || audio.sample_rate != Some(rate.get())
+            || moov.is_fragmented()
+        {
+            return None;
+        }
+
+        let stts = &trak.mdia.minf.stbl.stts;
+        // With HE-AAC a packet can count for twice as many frames as the decoder makes of it.
+        let (last, others) = stts.entries.split_last()?;
+        let is_whole = |entry: &SampleDurationEntry| entry.sample_delta == AAC_FRAMES;
+        let is_short = last.sample_count == 1 && last.sample_delta < AAC_FRAMES;
+        if !others.iter().all(is_whole) || !(is_whole(last) || is_short) {
+            return None;
+        }
+
+        let elst = trak.edts.as_ref().and_then(|edts| edts.elst.as_ref());
+        let entries = elst.map_or(&[][..], |elst| &elst.entries);
+        Self::find(rate, stts.total_duration, moov.mvhd.timescale, entries, itunes_gapless(moov))
+    }
+
+    /// From the edit list, or from iTunes' own tag `itunes`, if that list says nothing or less
+    /// exactly the same. `total` is the length with everything, at `rate`; a duration in the edit
+    /// list is in the timescale of the movie, and often rounded to 1 ms.
+    fn find(
+        rate: NonZero<u32>,
+        total: u64,
+        movie: NonZero<u32>,
+        entries: &[ElstEntry],
+        itunes: Option<&str>,
+    ) -> Option<Self> {
+        let itunes = itunes.and_then(|tag| Self::of_itunes(tag, total));
+        let listed = match entries {
+            [] => Self { start: 0, end: total },
+            [entry] if entry.media_rate_int == 1 && entry.media_rate_frac == 0 => {
+                let in_track = |ticks: u64| {
+                    let ticks = u128::from(ticks) * u128::from(rate.get());
+                    u64::try_from(ticks.div_ceil(u128::from(movie.get()))).ok()
+                };
+                let start = u64::try_from(entry.media_time).ok()?;
+                let end = start.checked_add(in_track(entry.segment_duration)?)?;
+                let tick = in_track(1)?;
+                if let Some(itunes) = itunes {
+                    if itunes.start == start && itunes.end.abs_diff(end) <= tick {
+                        return itunes.is_gap(rate, total).then_some(itunes);
+                    }
+                }
+                let is_all = entry.segment_duration == 0 || end.saturating_add(tick) >= total;
+                Self { start, end: if is_all { total } else { end } }
+            }
+            _ => return None,
+        };
+        let edit = match itunes {
+            Some(itunes) if listed == (Self { start: 0, end: total }) => itunes,
+            _ => listed,
+        };
+        edit.is_gap(rate, total).then_some(edit)
+    }
+
+    /// Whether it cuts off what an encoder adds, and not a part of the music.
+    fn is_gap(&self, rate: NonZero<u32>, total: u64) -> bool {
+        let most = u64::from(rate.get());
+        self.start < self.end
+            && self.end <= total
+            && (self.start > 0 || self.end < total)
+            && self.start <= most
+            && total - self.end <= most
+    }
+
+    /// From an `iTunSMPB` tag: hexadecimal numbers, of which the first says nothing, then the
+    /// delay, the padding, and the length. If they don't add up to the track, it is a tag from
+    /// another file.
+    fn of_itunes(tag: &str, total: u64) -> Option<Self> {
+        let mut numbers = tag.split_whitespace().map(|n| u64::from_str_radix(n, 16).ok());
+        let _ = numbers.next()?;
+        let (delay, padding, frames) = (numbers.next()??, numbers.next()??, numbers.next()??);
+        let end = delay.checked_add(frames)?;
+        let fits = end.checked_add(padding)?.abs_diff(total) <= u64::from(AAC_FRAMES);
+        (fits && frames > 0).then_some(Self { start: delay, end: end.min(total) })
+    }
+
+    /// The timestamp, duration, and the trims of the packet at `ts`.
+    fn apply(&self, ts: u64, dur: u32) -> Option<(Timestamp, u64, u64, u64)> {
+        let block = u64::from(dur.max(AAC_FRAMES));
+        let trim_start = self.start.saturating_sub(ts).min(block);
+        let trim_end = (ts + block).saturating_sub(self.end).min(block - trim_start);
+        let pts = i64::try_from(ts).ok()?.checked_sub(i64::try_from(self.start).ok()?)?;
+        Some((Timestamp::from(pts), block - trim_start - trim_end, trim_start, trim_end))
+    }
+}
+
+/// The text of the `iTunSMPB` tag.
+fn itunes_gapless(moov: &MoovAtom) -> Option<&str> {
+    let metadata = moov.udta.as_ref()?.meta.as_ref()?.metadata.as_ref()?;
+    let tag = metadata.media.tags.iter().find(|tag| tag.raw.key.ends_with(":iTunSMPB"))?;
+    match &tag.raw.value {
+        RawValue::String(value) => Some(value),
+        _ => None,
+    }
 }
 
 impl TrackState {
-    pub fn make(track_num: usize, trak: &TrakAtom, timespan: &TimeSpan) -> (Self, Track) {
+    pub fn make(
+        track_num: usize,
+        trak: &TrakAtom,
+        moov: &MoovAtom,
+        timespan: &TimeSpan,
+    ) -> (Self, Track) {
         let mut track = Track::new(trak.tkhd.id);
 
         // Create the codec parameters using the sample description atom.
@@ -74,12 +205,19 @@ impl TrackState {
             }
         }
 
+        let edit = Edit::of(trak, moov, &track);
+        if let Some(edit) = &edit {
+            let frames = edit.end - edit.start;
+            track.with_duration(Duration::from(frames)).with_num_frames(frames);
+        }
+
         let state = Self {
             track_num,
             track_id: trak.tkhd.id,
             cur_seg: 0,
             next_sample: 0,
             next_sample_pos: 0,
+            edit,
         };
 
         (state, track)
@@ -99,6 +237,8 @@ struct NextSampleInfo {
     time: Time,
     /// The duration of the next sample.
     dur: Duration,
+    /// What is to be cut off at its start and end.
+    trim: (Duration, Duration),
     /// The segment containing the next sample.
     seg_idx: usize,
 }
@@ -284,10 +424,6 @@ impl<'s> IsoMp4Reader<'s> {
             }
         }
 
-        if let Some(rev) = moov.take_metadata() {
-            metadata.push(rev);
-        }
-
         // Create a track and track state for each Track (trak) atom.
         let mut tracks = Vec::with_capacity(moov.traks.len());
         let mut track_states = Vec::with_capacity(moov.traks.len());
@@ -315,10 +451,14 @@ impl<'s> IsoMp4Reader<'s> {
                 TimeSpan::new(trak.mdia.mdhd.timescale, duration)
             };
 
-            let (track_state, track) = TrackState::make(t, trak, &timespan);
+            let (track_state, track) = TrackState::make(t, trak, &moov, &timespan);
 
             tracks.push(track);
             track_states.push(track_state);
+        }
+
+        if let Some(rev) = moov.take_metadata() {
+            metadata.push(rev);
         }
 
         // The number of tracks specified in the moov atom must match the number in the mvex atom.
@@ -359,7 +499,13 @@ impl<'s> IsoMp4Reader<'s> {
                 // Try to get the timestamp for the next sample of the track from the segment.
                 if let Some(timing) = seg.sample_timing(state.track_num, state.next_sample)? {
                     // Calculate the presentation time using the timestamp.
-                    let Some(ts) = timing.ts.try_into().ok()
+                    let edited = match &state.edit {
+                        Some(edit) => edit.apply(timing.ts, timing.dur),
+                        None => {
+                            timing.ts.try_into().ok().map(|ts| (ts, u64::from(timing.dur), 0, 0))
+                        }
+                    };
+                    let Some((ts, dur, trim_start, trim_end)) = edited
                     else {
                         return Ok(None);
                     };
@@ -384,7 +530,8 @@ impl<'s> IsoMp4Reader<'s> {
                                 track_id: state.track_id,
                                 ts,
                                 time: sample_time,
-                                dur: Duration::from(timing.dur),
+                                dur: Duration::from(dur),
+                                trim: (Duration::from(trim_start), Duration::from(trim_end)),
                                 seg_idx: seg_idx_delta + state.cur_seg,
                             });
                         }
@@ -522,11 +669,16 @@ impl<'s> IsoMp4Reader<'s> {
 
         let mut seg_skip = 0;
 
+        // The timestamp in the track, with the encoder's delay.
+        let edit = self.track_states[track_num].edit;
+        let start = edit.map_or(0, |edit| edit.start);
+        let media_ts = (ts.get() as u64).saturating_add(start);
+
         let seek_loc = 'locate: loop {
             // Iterate over all segments and attempt to find the segment and sample number that
             // contains the desired timestamp. Skip segments already examined.
             for (seg_idx, seg) in self.segs.iter().enumerate().skip(seg_skip) {
-                if let Some(sample_num) = seg.ts_sample(track_num, ts.get() as u64)? {
+                if let Some(sample_num) = seg.ts_sample(track_num, media_ts)? {
                     break 'locate SeekLocation { seg_idx, sample_num };
                 }
 
@@ -542,13 +694,23 @@ impl<'s> IsoMp4Reader<'s> {
 
         let seg = &self.segs[seek_loc.seg_idx];
 
+        // The first packet after a reset fades in, so with a delay the one before is decoded, too.
+        let mut seek_loc = seek_loc;
+        if edit.is_some() && seg.track_sample_range(track_num).start < seek_loc.sample_num {
+            seek_loc.sample_num -= 1;
+        }
+
         // Get the sample timing.
         let timing = seg.sample_timing(track_num, seek_loc.sample_num)?.unwrap();
 
         // Try to convert the sample timing to a timestamp.
-        let actual_ts = match Timestamp::try_from(timing.ts) {
-            Ok(ts) => ts,
-            _ => return seek_error(SeekErrorKind::OutOfRange),
+        let actual_ts = match edit {
+            Some(edit) => edit.apply(timing.ts, timing.dur).map(|edited| edited.0),
+            None => Timestamp::try_from(timing.ts).ok(),
+        };
+        let Some(actual_ts) = actual_ts
+        else {
+            return seek_error(SeekErrorKind::OutOfRange);
         };
 
         // Get the sample information.
@@ -640,12 +802,15 @@ impl FormatReader for IsoMp4Reader<'_> {
         let data =
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
 
-        Ok(Some(Packet::new(
+        let mut packet = Packet::new(
             next_sample_info.track_id,
             next_sample_info.ts,
             next_sample_info.dur,
             data,
-        )))
+        );
+        (packet.trim_start, packet.trim_end) = next_sample_info.trim;
+
+        Ok(Some(packet))
     }
 
     fn metadata(&mut self) -> Metadata<'_> {
@@ -759,3 +924,126 @@ impl From<AtomError> for Error {
 //         ((duration as u128 * dst_timescale.get() as u128) / src_timescale.get() as u128) as u64,
 //     )
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOTAL: u64 = 100 * 1024;
+
+    fn entry(segment_duration: u64, media_time: i64) -> ElstEntry {
+        ElstEntry { segment_duration, media_time, media_rate_int: 1, media_rate_frac: 0 }
+    }
+
+    /// At 44.1 kHz, in a movie that counts in 1 ms.
+    fn find(entries: &[ElstEntry], itunes: Option<&str>) -> Option<(u64, u64)> {
+        find_in(1_000, entries, itunes)
+    }
+
+    fn find_in(movie: u32, entries: &[ElstEntry], itunes: Option<&str>) -> Option<(u64, u64)> {
+        let (rate, movie) = (NonZero::new(44_100).unwrap(), NonZero::new(movie).unwrap());
+        Edit::find(rate, TOTAL, movie, entries, itunes).map(|edit| (edit.start, edit.end))
+    }
+
+    fn tag(delay: u64, padding: u64, frames: u64) -> String {
+        format!(" 00000000 {delay:08X} {padding:08X} {frames:016X} 00000000 00000000")
+    }
+
+    #[test]
+    fn edit_from_the_edit_list() {
+        assert_eq!(find(&[], None), None);
+        // 98,000 frames are 2222.2 ms.
+        assert_eq!(find(&[entry(2_223, 1024)], None), Some((1024, 99_059)));
+        // Up to the end, which is 2298.8 ms after the delay: rounded down, up, or not told.
+        for ms in [2_298, 2_299, 9_000, 0] {
+            assert_eq!(find(&[entry(ms, 1024)], None), Some((1024, TOTAL)), "{ms}");
+        }
+        assert_eq!(find(&[entry(2_297, 1024)], None), Some((1024, 102_322)));
+        // All of it.
+        assert_eq!(find(&[entry(2_322, 0)], None), None);
+    }
+
+    #[test]
+    fn unusual_edit_lists_are_ignored() {
+        assert_eq!(find(&[entry(100, -1), entry(2_000, 1024)], None), None);
+        assert_eq!(find(&[entry(2_000, -1)], None), None);
+        assert_eq!(find(&[entry(2_000, i64::MIN)], None), None);
+        // Behind the end.
+        assert_eq!(find(&[entry(0, TOTAL as i64)], None), None);
+        assert_eq!(find(&[entry(10, TOTAL as i64 + 1)], None), None);
+        assert_eq!(find(&[entry(u64::MAX, i64::MAX)], None), None);
+        // Another speed.
+        let twice = ElstEntry { media_rate_int: 2, ..entry(2_000, 1024) };
+        assert_eq!(find(&[twice], None), None);
+        let slower = ElstEntry { media_rate_int: 0, media_rate_frac: 0x4000, ..entry(2_000, 0) };
+        assert_eq!(find(&[slower], None), None);
+        // A part of the music: more than a second at the start, or at the end.
+        assert_eq!(find(&[entry(0, 44_100)], None), Some((44_100, TOTAL)));
+        assert_eq!(find(&[entry(0, 44_101)], None), None);
+        assert_eq!(find(&[entry(1_000, 1024)], None), None);
+    }
+
+    #[test]
+    fn edit_from_the_tag_of_itunes() {
+        let ours = tag(2112, 288, 100_000);
+        let ours = Some(ours.as_str());
+        let cut = Some((2112, 102_112));
+        assert_eq!(find(&[], ours), cut);
+        // The edit list says that it's all of it, or the same less exactly.
+        assert_eq!(find(&[entry(2_322, 0)], ours), cut);
+        assert_eq!(find(&[entry(2_268, 2112)], ours), cut);
+        assert_eq!(find_in(600, &[entry(1_361, 2112)], ours), cut);
+        // It says something else.
+        assert_eq!(find(&[entry(2_223, 1024)], ours), Some((1024, 99_059)));
+        assert_eq!(find(&[entry(100, -1), entry(2_000, 1024)], ours), None);
+        // The last packet says less than a whole one.
+        assert_eq!(find(&[], Some(&tag(1024, 1000, TOTAL - 1024))), Some((1024, TOTAL)));
+        // Nothing to cut off.
+        assert_eq!(find(&[], Some(&tag(0, 0, TOTAL))), None);
+    }
+
+    #[test]
+    fn a_tag_that_does_not_fit_is_ignored() {
+        for (delay, padding, frames) in [
+            (2112, 288, 98_900),
+            (2112, 288, 101_100),
+            (2112, 288, 0),
+            (TOTAL, 0, 1),
+            (44_101, 0, TOTAL - 44_101),
+            (0, 44_101, TOTAL - 44_101),
+            (u64::MAX, 1, 1),
+            (1, u64::MAX, 1),
+        ] {
+            let tag = tag(delay, padding, frames);
+            assert_eq!(find(&[], Some(&tag)), None, "{tag}");
+        }
+        for damaged in ["", " ", "0", " 0 840", "0 840 120", "0 x 120 186A0", "0 -840 120 186A0"] {
+            assert_eq!(find(&[], Some(damaged)), None, "{damaged:?}");
+        }
+        // The edit list counts then.
+        assert_eq!(find(&[entry(0, 1024)], Some("0 840")), Some((1024, TOTAL)));
+    }
+
+    #[test]
+    fn packets_are_cut() {
+        let edit = Edit { start: 2112, end: 10_300 };
+        let cut = |ts, dur| {
+            let (pts, dur, start, end) = edit.apply(ts, dur).unwrap();
+            (pts.get(), dur, start, end)
+        };
+        // The first two are only delay.
+        assert_eq!(cut(0, 1024), (-2112, 0, 1024, 0));
+        assert_eq!(cut(1024, 1024), (-1088, 0, 1024, 0));
+        assert_eq!(cut(2048, 1024), (-64, 960, 64, 0));
+        assert_eq!(cut(3072, 1024), (960, 1024, 0, 0));
+        assert_eq!(cut(9216, 1024), (7104, 1024, 0, 0));
+        assert_eq!(cut(10_240, 1024), (8128, 60, 0, 964));
+        // The last one says how much of it counts, but the decoder makes a whole one.
+        assert_eq!(cut(10_240, 60), (8128, 60, 0, 964));
+        // Only padding.
+        assert_eq!(cut(11_264, 1024), (9152, 0, 0, 1024));
+        // Delay and padding in one.
+        let edit = Edit { start: 100, end: 500 };
+        assert_eq!(edit.apply(0, 1024), Some((Timestamp::from(-100), 400, 100, 524)));
+    }
+}

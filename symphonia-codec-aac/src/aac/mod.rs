@@ -47,10 +47,11 @@ pub struct AacDecoder {
     sbinfo: GASubbandInfo,
     params: AudioCodecParameters,
     buf: AudioBuffer<f32>,
+    opts: AudioDecoderOptions,
 }
 
 impl AacDecoder {
-    pub fn try_new(params: &AudioCodecParameters, _opts: &AudioDecoderOptions) -> Result<Self> {
+    pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         // This decoder only supports AAC.
         if params.codec != CODEC_ID_AAC {
             return unsupported_error("aac: invalid codec");
@@ -105,7 +106,7 @@ impl AacDecoder {
 
         let buf = AudioBuffer::new(AudioSpec::new(asc.sample_rate, channels), asc.samples);
 
-        Ok(AacDecoder { asc, pairs: Vec::new(), dsp: dsp::Dsp::new(), sbinfo, params, buf })
+        Ok(AacDecoder { asc, pairs: Vec::new(), dsp: dsp::Dsp::new(), sbinfo, params, buf, opts: *opts })
     }
 
     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
@@ -241,6 +242,11 @@ impl AacDecoder {
             _ => return unsupported_error("aac: object type"),
         }
 
+        // Trim gaps.
+        if self.opts.gapless {
+            self.buf.trim(packet.trim_start.get() as usize, packet.trim_end.get() as usize);
+        }
+
         Ok(())
     }
 }
@@ -300,5 +306,41 @@ impl RegisterableAudioDecoder for AacDecoder {
             "Advanced Audio Coding",
             &[codec_profile!(CODEC_PROFILE_AAC_LC, "aac-lc", "Low Complexity"),]
         )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia_core::audio::layouts::CHANNEL_LAYOUT_MONO;
+    use symphonia_core::packet::Packet;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    /// The frames that come of a silent packet with these trims.
+    fn frames(is_gapless: bool, trim_start: u64, trim_end: u64) -> usize {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_AAC)
+            .with_sample_rate(44_100)
+            .with_channels(CHANNEL_LAYOUT_MONO);
+        let options = AudioDecoderOptions::default().gapless(is_gapless);
+        let mut decoder = AacDecoder::try_new(&params, &options).unwrap();
+        let dur = Duration::from(1024 - trim_start - trim_end);
+        // One channel without any band, and the end.
+        let mut packet = Packet::new(0, Timestamp::from(0), dur, vec![0, 0, 0, 7]);
+        packet.trim_start = Duration::from(trim_start);
+        packet.trim_end = Duration::from(trim_end);
+        decoder.decode(&packet).unwrap().frames()
+    }
+
+    #[test]
+    fn delay_and_padding_are_cut_off() {
+        assert_eq!(frames(true, 0, 0), 1024);
+        assert_eq!(frames(true, 64, 0), 960);
+        assert_eq!(frames(true, 0, 964), 60);
+        assert_eq!(frames(true, 100, 524), 400);
+        assert_eq!(frames(true, 1024, 0), 0);
+        assert_eq!(frames(true, 0, 1024), 0);
+        assert_eq!(frames(false, 100, 524), 1024);
     }
 }
