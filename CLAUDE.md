@@ -74,6 +74,11 @@ only the Symphonia integration layer).
   `symphonia-codec-aac` applies the trims. Only for plain AAC-LC whose timescale is its sample
   rate, one edit at normal speed, and at most one second at each end; anything else is read as
   upstream does. Guarded by unit tests in both crates.
+- **Files that broke off while they were copied.** `symphonia-format-isomp4`
+  (`atoms/mod.rs::next_header`) reads a top-level `mdat` that is longer than the file up to the
+  file's end, where upstream leaves it out and then reads nothing. Only if the length is known.
+  `symphonia-format-riff` (`aiff/mod.rs`) opens an AIFF whose sound chunk breaks off. Guarded by
+  a unit test in each crate.
 - Crate metadata bumped to 0.6.0 / edition 2024 / MSRV 1.85;
   registration wired into `symphonia/src/lib.rs`.
 

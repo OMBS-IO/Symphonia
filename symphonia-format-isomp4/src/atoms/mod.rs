@@ -657,7 +657,18 @@ impl<R: ReadAtom> AtomIterator<R> {
             }
         }
 
-        let atom = AtomHeader::read(&mut self.reader)?;
+        let mut atom = AtomHeader::read(&mut self.reader)?;
+
+        // Local patch: a file that broke off while it was copied has only the first part of its media data.
+        // That part can be read. The length is only known if the source is seekable.
+        if self.stack.is_empty() && atom.atom_type() == AtomType::MediaData {
+            if let (Some(len), Some(end)) = (self.len, atom.end()) {
+                if end > len && self.reader.pos() <= len {
+                    log::warn!("the media data ends {} bytes too early", end - len);
+                    atom.atom_len = NonZeroU64::new(len - atom.pos());
+                }
+            }
+        }
 
         // let indent = 2 * self.stack.len();
         // log::trace!(
@@ -1078,5 +1089,45 @@ impl<R: ReadAtom> AtomIterator<R> {
         let mut buf = [0u8; std::mem::size_of::<u64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(f64::from_be_bytes(buf))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use symphonia_core::io::MediaSourceStream;
+
+    fn atom(name: &[u8; 4], size: u32, body: usize) -> Vec<u8> {
+        [&size.to_be_bytes()[..], name, &vec![0; body]].concat()
+    }
+
+    /// The top-level atoms of `bytes`: their type and end.
+    fn all(bytes: Vec<u8>, is_len_known: bool) -> Vec<(AtomType, Option<u64>)> {
+        let len = is_len_known.then_some(bytes.len() as u64);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut it = AtomIterator::new(mss, len);
+        let mut all = Vec::new();
+        while let Ok(Some(header)) = it.next_header() {
+            all.push((header.atom_type(), header.end()));
+        }
+        all
+    }
+
+    #[test]
+    fn media_data_that_breaks_off_is_read_up_to_the_end_of_the_file() {
+        let free = atom(b"free", 16, 8);
+        let data = |size, body| [free.clone(), atom(b"mdat", size, body)].concat();
+        let found = (AtomType::Free, Some(16));
+        // Whole, and cut.
+        assert_eq!(all(data(108, 100), true), [found, (AtomType::MediaData, Some(124))]);
+        assert_eq!(all(data(108, 40), true), [found, (AtomType::MediaData, Some(64))]);
+        // Nothing of it is there.
+        assert_eq!(all(data(108, 0), true), [found, (AtomType::MediaData, Some(24))]);
+        // A stream whose length isn't known says what the file says.
+        assert_eq!(all(data(108, 40), false), [found, (AtomType::MediaData, Some(124))]);
+        // Anything else that breaks off is left out, as before.
+        let cut = [free.clone(), atom(b"skip", 108, 40)].concat();
+        assert_eq!(all(cut, true), [found]);
     }
 }

@@ -137,7 +137,12 @@ impl<'s> AiffReader<'s> {
 
                     // The length of the sound data chunk must also be known.
                     if let Some(len) = ssnd.as_ref().unwrap().len {
-                        mss.ignore_bytes(u64::from(len))?;
+                        match mss.ignore_bytes(u64::from(len)) {
+                            // Local patch: the file broke off while it was copied. What is there of the
+                            // sound can be read, and nothing comes after it.
+                            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                            skipped => skipped?,
+                        }
                     }
                     else {
                         break;
@@ -465,5 +470,39 @@ impl FormatReader for AiffReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// 16-bit stereo at 44.1 kHz.
+    fn aiff(frames: u32) -> Vec<u8> {
+        let chunk =
+            |name: &[u8], body: &[u8]| [name, &(body.len() as u32).to_be_bytes(), body].concat();
+        let rate = [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0];
+        let comm = [&[0, 2][..], &frames.to_be_bytes(), &[0, 16], &rate].concat();
+        let ssnd = vec![0; 8 + frames as usize * 4];
+        let form = [b"AIFF".to_vec(), chunk(b"COMM", &comm), chunk(b"SSND", &ssnd)].concat();
+        chunk(b"FORM", &form)
+    }
+
+    #[test]
+    fn a_file_that_breaks_off_is_read_up_to_its_end() {
+        let whole = aiff(44_100);
+        for part in [100, 90, 50] {
+            let file = whole[..whole.len() * part / 100].to_vec();
+            let sound = file.len() - (whole.len() - 44_100 * 4);
+            let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+            let mut reader = AiffReader::try_new(mss, Default::default()).unwrap();
+            let mut read = 0;
+            while let Ok(Some(packet)) = reader.next_packet() {
+                read += packet.data.len();
+            }
+            // What is left may not fill a packet.
+            assert!(read <= sound && sound - read < 8 * 1024, "{part} %: {read} of {sound}");
+        }
     }
 }
